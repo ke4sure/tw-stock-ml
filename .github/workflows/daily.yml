@@ -2,7 +2,10 @@ name: 每日更新預測
 
 on:
   schedule:
-    - cron: "30 10 * * 1-5"   # 台灣時間週一到週五 18:30(GitHub 可能延遲幾十分鐘)
+    - cron: "13 23 * * 0-4"   # 台灣時間週一到週五 07:13(盤前:納入昨晚美股收盤)
+    - cron: "41 23 * * 0-4"   # 台灣時間 07:41(盤前備援)
+    - cron: "37 10 * * 1-5"   # 台灣時間 18:37(盤後:對答案 + 更新)
+    - cron: "47 12 * * 1-5"   # 台灣時間 20:47(盤後備援)
   workflow_dispatch:           # 也可以在 Actions 頁面手動按「Run workflow」
 
 permissions:
@@ -35,6 +38,7 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
+          git pull --rebase --autostash || true
           git add docs data || true
-          git diff --cached --quiet || git commit -m "每日更新 $(TZ=Asia/Taipei date +%F)"
+          git diff --cached --quiet || git commit -m "每日更新 $(TZ=Asia/Taipei date '+%F %H:%M')"
           git push
