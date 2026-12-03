@@ -1,7 +1,7 @@
 """
-台股機器學習選股模型 v4
+台股機器學習選股模型 v5
 - 價量(yfinance)+ 基本面 / 估值 / 籌碼(FinMind)
-- 短期(20 交易日)與長期(250 交易日)兩個模型
+- 明日(1 交易日)、短期(20 交易日)、長期(250 交易日)三個模型;明日模型每天對答案並依錯誤調整權重
 - LightGBM 迴歸 + Ridge + LambdaRank 排序 → 扣掉產業 / beta / 規模影響 → 5 日平滑 = 主要分數
 - 回測模擬實際持股(換股緩衝、依實際換手算成本),並用 bootstrap / PSR 估計結果的可信度
 - 輸出網站到 docs/(GitHub Pages 會直接顯示)
@@ -83,6 +83,7 @@ INDUSTRY_OF = {c: ind for ind, g in INDUSTRIES.items() for c in g}
 WATCHLIST = ["0050", "2330", "2324", "4958", "6488", "3008", "1560"]
 
 MARKET_TICKER, SOX_TICKER, FX_TICKER = "^TWII", "^SOX", "TWD=X"
+NDX_TICKER, TSM_ADR = "^IXIC", "TSM"   # 那斯達克、台積電 ADR(美股收盤後、台股開盤前就知道)
 START = "2015-01-01"
 FM_START = "2014-01-01"
 TRAIN_YEARS = 4
@@ -91,6 +92,9 @@ COST = 0.004
 MIN_STOCKS = 30
 SHORT = {"name": "短期", "horizon": 20, "retrain": 20}
 LONG = {"name": "長期", "horizon": 250, "retrain": 60}
+NEXT = {"name": "明日", "horizon": 1, "retrain": 60, "recency": True, "night": True}
+HALF_LIFE_DAYS = 365   # 明日模型:越近的資料權重越高(一年前的資料權重剩一半)
+ADAPT_WINDOW = 20      # 明日模型:依最近 20 個交易日誰預測得準,調整子模型權重
 
 
 # ============================================================
@@ -103,7 +107,7 @@ def download_prices():
         raw = yf.download(tickers, start=START, auto_adjust=True, progress=False,
                           group_by="column")
         out = []
-        for field in ["Close", "Volume"]:
+        for field in ["Close", "Volume", "Open"]:
             x = raw[field]
             if isinstance(x, pd.Series):
                 x = x.to_frame(tickers[0])
@@ -120,23 +124,26 @@ def download_prices():
         return s.dropna()
 
     codes = list(STOCKS)
-    close, vol = _dl([c + ".TW" for c in codes])
+    close, vol, opn = _dl([c + ".TW" for c in codes])
     ok = [c for c in codes if c in close.columns and close[c].notna().sum() > 250]
-    closes, vols = [close[ok]], [vol[ok]]
+    closes, vols, opens = [close[ok]], [vol[ok]], [opn[ok]]
     retry = [c for c in codes if c not in ok]
     if retry:
-        c2, v2 = _dl([c + ".TWO" for c in retry])
+        c2, v2, o2 = _dl([c + ".TWO" for c in retry])
         ok2 = [c for c in retry if c in c2.columns and c2[c].notna().sum() > 250]
         closes.append(c2[ok2])
         vols.append(v2[ok2])
+        opens.append(o2[ok2])
         ok += ok2
     failed = [c for c in codes if c not in ok]
     if failed:
         print("⚠ 抓不到股價(已略過):", failed)
     close = pd.concat(closes, axis=1).sort_index().dropna(how="all")
     volume = pd.concat(vols, axis=1).reindex(close.index)
+    opn = pd.concat(opens, axis=1).reindex(close.index)
     market = _one(MARKET_TICKER).reindex(close.index).ffill()
-    return close, volume, market, _one(SOX_TICKER), _one(FX_TICKER)
+    us = {"sox": _one(SOX_TICKER), "ndx": _one(NDX_TICKER), "tsm": _one(TSM_ADR)}
+    return close, volume, opn, market, us, _one(FX_TICKER)
 
 
 FM_URL = "https://api.finmindtrade.com/api/v4/data"
@@ -392,6 +399,7 @@ def daily_fm_features(close, volume, codes):
             for k in ["foreign", "trust", "dealer"]:
                 if k in g:
                     x = pd.to_numeric(g[k], errors="coerce")
+                    d[f"{k}_1"] = x / v.rolling(20).mean()
                     d[f"{k}_5"] = x.rolling(5, min_periods=3).sum() / v.rolling(5).sum()
                     d[f"{k}_20"] = x.rolling(20, min_periods=10).sum() / v.rolling(20).sum()
             feats[t] = d
@@ -420,6 +428,8 @@ def lag_to_tw(series, tw_index):
 
 MKT_FEATS = ["mkt_ret_5", "mkt_ret_20", "mkt_gap_ma60", "mkt_vol_20",
              "sox_ret_5", "sox_ret_20", "fx_ret_20"]
+NIGHT_STOCK = ["sox_exp", "ndx_exp"]                  # 明日模型專用(個股)
+NIGHT_MKT = ["sox_night", "ndx_night", "tsm_night"]   # 明日模型專用(市場)
 
 
 # 防守分數:現金多、負債低、自由現金流穩定、波動小、配息高(金融股與 ETF 財報結構不同,不計算)
@@ -437,8 +447,24 @@ def defensive_score(data):
     return raw.groupby(data["date"]).rank(pct=True)
 
 
-def build_panel(close, volume, market, sox_raw, fx_raw):
+def us_night(series, tw_index):
+    """美股「當天晚上」的報酬,對齊到同一個台股日期:
+    台股 d 日收盤後,美股 d 日開盤,台灣時間 d+1 早上收盤 → 台股 d+1 開盤前就知道。
+    只給明日模型用(盤前預測);美股還沒收盤的日子是空值。"""
+    r = pct(series)
+    out = r.reindex(tw_index)
+    known = tw_index <= series.index.max()
+    out[known] = out[known].fillna(0)      # 美股休市 = 0
+    return out
+
+
+def build_panel(close, volume, opn, market, us, fx_raw):
+    sox_raw = us["sox"]
     sox, fx = lag_to_tw(sox_raw, close.index), lag_to_tw(fx_raw, close.index)
+    night = pd.DataFrame({"sox_night": us_night(us["sox"], close.index),
+                          "ndx_night": us_night(us["ndx"], close.index),
+                          "tsm_night": us_night(us["tsm"], close.index)})
+    sox_prev, ndx_prev = night["sox_night"].shift(1), night["ndx_night"].shift(1)
     mret = pct(market)
     mkt = pd.DataFrame({
         "mkt_ret_5": pct(market, 5), "mkt_ret_20": pct(market, 20),
@@ -471,9 +497,20 @@ def build_panel(close, volume, market, sox_raw, fx_raw):
         df["raw_close"] = c
         df["volu_ratio"] = v.rolling(5).mean() / v.rolling(60).mean()
         df["amihud"] = (r.abs() / dollar.replace(0, np.nan)).rolling(20).mean()
+        o = opn[t]
+        df["ovn_1"] = o / c.shift(1) - 1                  # 隔夜報酬(研究:台股隔夜報酬有短期延續性)
+        df["intra_1"] = c / o - 1                         # 日內報酬
+        df["ovn_5"] = df["ovn_1"].rolling(5).sum()
+        df["intra_5"] = df["intra_1"].rolling(5).sum()
+        # 對美股的敏感度 × 昨晚美股漲跌 = 這檔股票明天「被美股帶動」的預期幅度(只給明日模型)
+        b_sox = r.rolling(60).cov(sox_prev) / sox_prev.rolling(60).var()
+        b_ndx = r.rolling(60).cov(ndx_prev) / ndx_prev.rolling(60).var()
+        df["sox_exp"] = b_sox * night["sox_night"]
+        df["ndx_exp"] = b_ndx * night["ndx_night"]
+        df["fut_oc_1"] = c.shift(-1) / o.shift(-1) - 1    # 明天開盤買、收盤賣(實際可交易)
         if t in fm_daily:
             df = df.join(fm_daily[t])
-        for h in (SHORT["horizon"], LONG["horizon"]):
+        for h in (NEXT["horizon"], SHORT["horizon"], LONG["horizon"]):
             df[f"fut_{h}"] = c.shift(-h) / c - 1
         df["ticker"] = t
         rows.append(df[c.notna()])
@@ -504,7 +541,7 @@ def build_panel(close, volume, market, sox_raw, fx_raw):
             data["raw_" + k] = data[k]
 
     fut_cols = [c for c in data.columns if c.startswith("fut_")]
-    stock_feats = [c for c in data.columns if c not in ["date", "ticker", "raw_close"] + fut_cols
+    stock_feats = [c for c in data.columns if c not in ["date", "ticker", "raw_close"] + fut_cols + NIGHT_STOCK
                    and not c.startswith("raw_")]
     # 全部缺值的欄位(例如 FinMind 沒抓到)就不用
     stock_feats = [c for c in stock_feats if data[c].notna().mean() > 0.05]
@@ -513,12 +550,15 @@ def build_panel(close, volume, market, sox_raw, fx_raw):
     data = data[n >= MIN_STOCKS].copy()
     data["raw_ret_20"] = data["ret_20"]
     data["raw_beta"] = data["beta_60"]
+    data["raw_vol_20"] = data["vol_20"]
     for k in ["rev_yoy", "earn_yield", "foreign_20"]:
         if k in data:
             data["raw_" + k] = data[k]
-    data[stock_feats] = data.groupby("date")[stock_feats].rank(pct=True)
+    data["raw_sox_exp"] = data["sox_exp"]
+    data[stock_feats + NIGHT_STOCK] = data.groupby("date")[stock_feats + NIGHT_STOCK].rank(pct=True)
     data = data.merge(mkt, left_on="date", right_index=True, how="left")
-    for h in (SHORT["horizon"], LONG["horizon"]):
+    data = data.merge(night, left_on="date", right_index=True, how="left")
+    for h in (NEXT["horizon"], SHORT["horizon"], LONG["horizon"]):
         data[f"target_{h}"] = data.groupby("date")[f"fut_{h}"].rank(pct=True)
     data["industry"] = data["ticker"].map(INDUSTRY_OF)
     data["defensive"] = defensive_score(data)
@@ -558,13 +598,19 @@ except ImportError:
     GBM_NAME = "HistGradientBoosting"
 
 
-def fit_models(tr, stock_feats, h):
-    """訓練三個模型:LightGBM 迴歸、Ridge 線性、LambdaRank 排序(直接學「誰排前面」)"""
-    feats = stock_feats + MKT_FEATS
+def fit_models(tr, stock_feats, h, recency=False, night=False):
+    """訓練三個模型:LightGBM 迴歸、Ridge 線性、LambdaRank 排序(直接學「誰排前面」)
+    recency=True:越近的資料權重越高,讓模型更快學到最近的錯誤"""
+    sfeats = stock_feats + (NIGHT_STOCK if night else [])
+    feats = sfeats + MKT_FEATS + (NIGHT_MKT if night else [])
     y = tr[f"target_{h}"]
-    models = {"feats": feats, "stock_feats": stock_feats,
-              "gbm": make_gbm().fit(tr[feats], y),
-              "ridge": Ridge(alpha=10.0).fit(tr[stock_feats].fillna(0.5), y)}
+    w = None
+    if recency:
+        age = (tr["date"].max() - tr["date"]).dt.days.values
+        w = 0.5 ** (age / HALF_LIFE_DAYS)
+    models = {"feats": feats, "stock_feats": sfeats,
+              "gbm": make_gbm().fit(tr[feats], y, sample_weight=w),
+              "ridge": Ridge(alpha=10.0).fit(tr[sfeats].fillna(0.5), y, sample_weight=w)}
     if make_ranker is not None:
         trs = tr.sort_values(["date", "ticker"])
         rel = np.minimum((trs[f"target_{h}"] * 5).astype(int), 4)  # 0~4 五個等級
@@ -613,7 +659,7 @@ def smooth_scores(df, col="neutral_r", days=SMOOTH_DAYS):
     return df.sort_values(["date", "ticker"]).reset_index(drop=True)
 
 
-KEEP = ["date", "ticker", "industry", "beta_60", "log_dollar_vol", "ret_20", "defensive"]
+KEEP = ["date", "ticker", "industry", "beta_60", "log_dollar_vol", "ret_20", "defensive", "raw_vol_20"]
 
 
 def walk_forward(data, stock_feats, cfg):
@@ -629,8 +675,10 @@ def walk_forward(data, stock_feats, cfg):
         te = lab[lab["date"].isin(dates[i:i + step])]
         if len(tr) < 5000 or te.empty:
             continue
-        models = fit_models(tr, stock_feats, h)
-        out = te[KEEP + [f"fut_{h}"]].copy().rename(columns={f"fut_{h}": "fut"})
+        nightly = cfg.get("night", False)
+        models = fit_models(tr, stock_feats, h, recency=cfg.get("recency", False), night=nightly)
+        extra = ["fut_oc_1", "sox_exp"] if nightly else []
+        out = te[KEEP + extra + [f"fut_{h}"]].copy().rename(columns={f"fut_{h}": "fut", "fut_oc_1": "fut_oc"})
         for m, v in predict_models(models, te).items():
             out[m] = v
         preds.append(out)
@@ -727,6 +775,208 @@ def simulate(excess, h, n_boot=5000, seed=7):
             "ann_excess": float(x.mean() * per_year), "psr": float(psr)}
 
 
+
+# ============================================================
+# 5b. 明日模型:預測下一個交易日,並從每天的錯誤中學習
+# ============================================================
+SUBS = ["gbm", "ridge", "rank"]
+SUB_NAMES = {"gbm": "LightGBM", "ridge": "Ridge", "rank": "LambdaRank"}
+
+
+def daily_ic(pred, col):
+    return pred.groupby("date").apply(lambda d: d[col].corr(d["fut_rank"]))
+
+
+def adaptive_scores(pred, window=ADAPT_WINDOW):
+    """動態權重:每天看三個子模型「最近 window 天」誰預測得準(Rank IC 高),準的權重就調高。
+    只用前一天以前的結果(shift 1),不會偷看答案。"""
+    subs = [m for m in SUBS if m + "_r" in pred]
+    ics = pd.DataFrame({m: daily_ic(pred, m + "_r") for m in subs}).sort_index()
+    w = ics.rolling(window, min_periods=5).mean().shift(1).clip(lower=0)
+    tot = w.sum(axis=1)
+    w = w.div(tot.where(tot > 0), axis=0).fillna(1 / len(subs))
+    W = w.reindex(pred["date"]).values
+    pred["adapt_raw"] = (pred[[m + "_r" for m in subs]].values * W).sum(axis=1)
+    pred["adapt"] = pred.groupby("date")["adapt_raw"].rank(pct=True)
+    return pred, ics, w
+
+
+def nextday_eval(pred):
+    """明日模型的歷史驗證(樣本外)"""
+    p = pred.copy()
+    p["excess"] = p["fut"] - p.groupby("date")["fut"].transform("mean")
+    p["dec"] = np.ceil(p.groupby("date")["adapt"].rank(pct=True) * 10).clip(1, 10).astype(int)
+    # 校正表:分數落在第幾組 → 歷史上隔天平均超額報酬、贏過平均的機率(用最近兩年)
+    rec = p[p["date"] >= p["date"].max() - np.timedelta64(730, "D")]
+    calib = rec.groupby("dec")["excess"].agg(mean="mean", p_win=lambda x: (x > 0).mean())
+    ic = []
+    p["us_base"] = p.groupby("date")["sox_exp"].rank(pct=True)
+    for col, name in ([("adapt", "動態權重(主要)"), ("ens", "固定平均")] + [(m + "_r", SUB_NAMES[m]) for m in SUBS if m + "_r" in p]
+                      + [("us_base", "只看美股隔夜(基準)")]):
+        s = daily_ic(p, col)
+        ic.append({"model": name, "ric": s.mean(), "pos": (s > 0).mean(), "ric20": s.tail(20).mean()})
+    p["top"] = p.groupby("date")["adapt"].rank(ascending=False, method="first") <= 10
+    daily = p[p["top"]].groupby("date")["excess"].mean()
+    p["excess_oc"] = p["fut_oc"] - p.groupby("date")["fut_oc"].transform("mean")
+    daily_oc = p[p["top"]].groupby("date")["excess_oc"].mean()
+    sets = p[p["top"]].groupby("date")["ticker"].apply(set)
+    turn = [len(b - a) / 10 for a, b in zip(sets.iloc[:-1], sets.iloc[1:])]
+    avg_turn = float(np.mean(turn)) if turn else None
+    return {
+        "calib": calib,
+        "ic": ic,
+        "hit": float((daily > 0).mean()),
+        "gross_ann": float(daily.mean() * 252),
+        "net_ann": float((daily.mean() - COST * (avg_turn or 0)) * 252),
+        "turnover": avg_turn,
+        "hit_oc": float((daily_oc > 0).mean()),
+        "gross_oc": float(daily_oc.mean() * 252),
+        "days": int(len(daily)),
+        "cum": (1 + daily).cumprod(),
+    }
+
+
+def nextday_log(close, opn, latest_nd, today_str, stage):
+    """每日對答案:記錄今天的預測;把以前的預測和隔天實際收盤比對,分析錯在哪裡"""
+    f = DOCS / "nextday_log.csv"
+    cols = ["date", "stage", "ticker", "name", "industry", "rank", "score", "close", "pred_ret", "pred_price", "low", "high"]
+    log = latest_nd[cols[2:]].copy()
+    log.insert(0, "stage", stage)
+    log.insert(0, "date", today_str)
+    if f.exists():
+        old = pd.read_csv(f, dtype={"ticker": str, "date": str})
+        same = old[old["date"] == today_str]
+        # 已有「盤前(含美股)」的預測,就不要被沒有美股資訊的版本蓋掉
+        if stage != "盤前" and not same.empty and (same.get("stage") == "盤前").any():
+            log = old
+        else:
+            log = pd.concat([old[old["date"] != today_str], log], ignore_index=True)
+    log = log.reindex(columns=cols)
+    log.to_csv(f, index=False, encoding="utf-8-sig")
+
+    idx = close.index
+    rows = []
+    for d, g in log.groupby("date"):
+        p = idx.get_indexer([pd.Timestamp(d)])[0]
+        if p < 0 or p + 1 >= len(idx):
+            continue
+        nxt = close.iloc[p + 1]
+        g = g.copy()
+        g["actual_close"] = g["ticker"].map(nxt)
+        g["actual_open"] = g["ticker"].map(opn.iloc[p + 1])
+        g["oc_ret"] = g["actual_close"] / g["actual_open"] - 1
+        g["actual_ret"] = g["actual_close"] / g["close"] - 1
+        g = g.dropna(subset=["actual_ret"])
+        if g.empty:
+            continue
+        g["actual_excess"] = g["actual_ret"] - g["actual_ret"].mean()
+        g["dir_ok"] = np.sign(g["pred_ret"]) == np.sign(g["actual_excess"])
+        g["in_range"] = (g["actual_close"] >= g["low"]) & (g["actual_close"] <= g["high"])
+        g["price_err"] = g["pred_price"] / g["actual_close"] - 1
+        g["next_date"] = idx[p + 1].strftime("%Y-%m-%d")
+        g["mkt"] = g["actual_ret"].mean()
+        rows.append(g)
+    if not rows:
+        return None
+    ev = pd.concat(rows, ignore_index=True)
+    per_day = ev.groupby("date").apply(lambda g: pd.Series({
+        "next_date": g["next_date"].iloc[0],
+        "top_excess": g.nsmallest(10, "rank")["actual_excess"].mean(),
+        "top_oc": g.nsmallest(10, "rank")["oc_ret"].mean() - g["oc_ret"].mean(),
+        "stage": str(g["stage"].iloc[0]) if "stage" in g else "",
+        "dir_hit": g["dir_ok"].mean(),
+        "in_range": g["in_range"].mean(),
+        "mae": g["price_err"].abs().mean(),
+        "mkt": g["mkt"].iloc[0],
+    })).sort_index(ascending=False)
+    last_d = per_day.index[0]
+    last = ev[ev["date"] == last_d].sort_values("rank")
+    detail = pd.concat([last.head(10), last.tail(5)]).drop_duplicates("ticker")
+    by_ind = ev.groupby("industry")["dir_ok"].agg(["mean", "count"]).sort_values("mean")
+    ev["mkt_type"] = np.where(ev["mkt"] > 0, "大盤上漲日", "大盤下跌日")
+    by_mkt = ev.groupby("mkt_type").apply(lambda g: g.groupby("date").apply(
+        lambda d: d.nsmallest(10, "rank")["actual_excess"].mean()).gt(0).mean())
+    return {"per_day": per_day, "detail": detail, "by_ind": by_ind, "by_mkt": by_mkt, "last_d": last_d}
+
+
+def nextday_predict(data, stock_feats, nd_pred, nd_weights, nd_eval, close, stale, today):
+    """用最新資料訓練明日模型,依動態權重合併,換算成預測價與 ±1 個標準差區間"""
+    h = NEXT["horizon"]
+    lab = data.dropna(subset=[f"target_{h}"])
+    end = lab["date"].max()
+    models = fit_models(lab[lab["date"] >= end - np.timedelta64(365 * TRAIN_YEARS, "D")], stock_feats, h,
+                        recency=True, night=True)
+    lt = data[(data["date"] == today) & (~data["ticker"].isin(stale))].copy().reset_index(drop=True)
+    us_ready = bool(lt["sox_night"].notna().all())
+    tmp = lt[KEEP].copy()
+    for m, v in predict_models(models, lt).items():
+        tmp[m] = v
+    tmp = add_scores(tmp)
+    # 最新權重:用到昨天為止「最近 20 天」的實際表現
+    ics = pd.DataFrame({m: daily_ic(nd_pred, m + "_r") for m in SUBS if m + "_r" in nd_pred}).sort_index()
+    w = ics.tail(ADAPT_WINDOW).mean().clip(lower=0)
+    w = w / w.sum() if w.sum() > 0 else pd.Series(1 / len(w), index=w.index)
+    tmp["score_raw"] = sum(tmp[m + "_r"] * w[m] for m in w.index)
+    tmp["score"] = tmp["score_raw"].rank(pct=True)
+    tmp["dec"] = np.ceil(tmp["score"] * 10).clip(1, 10).astype(int)
+    calib = nd_eval["calib"]
+    tmp["pred_ret"] = tmp["dec"].map(calib["mean"])
+    tmp["p_win"] = tmp["dec"].map(calib["p_win"])
+    tmp["close"] = tmp["ticker"].map(close.loc[today])
+    tmp["pred_price"] = tmp["close"] * (1 + tmp["pred_ret"])
+    sd = tmp["raw_vol_20"].fillna(tmp["raw_vol_20"].median())
+    tmp["low"], tmp["high"] = tmp["close"] * (1 - sd), tmp["close"] * (1 + sd)
+    tmp["rank"] = tmp["score"].rank(ascending=False, method="first").astype(int)
+    tmp["name"] = tmp["ticker"].map(STOCKS)
+    weights = {"now": {SUB_NAMES[m]: float(w[m]) for m in w.index},
+               "ic20": {SUB_NAMES[m]: float(ics[m].tail(ADAPT_WINDOW).mean()) for m in ics.columns},
+               "hist": {"dates": [d.strftime("%Y-%m-%d") for d in nd_weights.index[-120:]],
+                        **{SUB_NAMES[m]: [round(float(v), 3) for v in nd_weights[m].iloc[-120:]] for m in nd_weights.columns}}}
+    weights["us_ready"] = us_ready
+    weights["us"] = {k: (None if pd.isna(lt[k].iloc[0]) else float(lt[k].iloc[0])) for k in NIGHT_MKT}
+    return tmp.sort_values("rank"), weights
+
+
+def nextday_payload(latest_nd, weights, nd_eval, live):
+    cum = nd_eval["cum"]
+    out = {
+        "rows": [{"rank": int(r["rank"]), "code": r["ticker"], "name": r["name"], "ind": r["industry"],
+                  "score": _c(r["score"], 3), "p": _c(r["p_win"], 3), "ret": _c(r["pred_ret"], 5),
+                  "close": _c(r["close"], 2), "price": _c(r["pred_price"], 2),
+                  "low": _c(r["low"], 2), "high": _c(r["high"], 2)} for _, r in latest_nd.iterrows()],
+        "weights": weights,
+        "ic": [{k: (_c(v) if k != "model" else v) for k, v in r.items()} for r in nd_eval["ic"]],
+        "hit": _c(nd_eval["hit"], 3), "gross": _c(nd_eval["gross_ann"]), "net": _c(nd_eval["net_ann"]),
+        "hit_oc": _c(nd_eval["hit_oc"], 3), "gross_oc": _c(nd_eval["gross_oc"]),
+        "turnover": _c(nd_eval["turnover"], 3), "days": nd_eval["days"],
+        "calib": [{"dec": int(d), "mean": _c(r["mean"], 5), "p": _c(r["p_win"], 3)} for d, r in nd_eval["calib"].iterrows()],
+        "cum": {"dates": [d.strftime("%Y-%m-%d") for d in cum.index[::5]], "v": [_c(v) for v in cum.values[::5]]},
+        "live": None,
+    }
+    if live is not None:
+        pdays = live["per_day"]
+        out["live"] = {
+            "n": int(len(pdays)),
+            "top_win": _c((pdays["top_excess"] > 0).mean(), 3),
+            "oc_win": _c((pdays["top_oc"] > 0).mean(), 3),
+            "dir_hit": _c(pdays["dir_hit"].mean(), 3),
+            "in_range": _c(pdays["in_range"].mean(), 3),
+            "mae": _c(pdays["mae"].mean(), 4),
+            "days": [{"date": d, "next": r["next_date"], "stage": r["stage"], "top": _c(r["top_excess"]),
+                      "oc": _c(r["top_oc"]), "dir": _c(r["dir_hit"], 3),
+                      "rng": _c(r["in_range"], 3), "mkt": _c(r["mkt"])} for d, r in pdays.head(30).iterrows()],
+            "last_d": live["last_d"],
+            "detail": [{"rank": int(r["rank"]), "code": r["ticker"], "name": r["name"],
+                        "pred": _c(r["pred_ret"], 5), "price": _c(r["pred_price"], 2),
+                        "actual": _c(r["actual_close"], 2), "aret": _c(r["actual_ret"]),
+                        "aex": _c(r["actual_excess"]), "ok": bool(r["dir_ok"]), "rng": bool(r["in_range"])}
+                       for _, r in live["detail"].iterrows()],
+            "by_ind": [{"ind": i, "hit": _c(r["mean"], 3), "n": int(r["count"])} for i, r in live["by_ind"].iterrows()],
+            "by_mkt": {k: _c(v, 3) for k, v in live["by_mkt"].items()},
+        }
+    return out
+
+
 # ============================================================
 # 6. 網站輸出
 # ============================================================
@@ -738,7 +988,7 @@ def _c(x, nd=4):
     return None if np.isnan(x) else round(x, nd)
 
 
-def build_site(close, short_pred, short_eval, long_eval, latest, importance):
+def build_site(close, short_pred, short_eval, long_eval, latest, importance, nextday=None):
     DOCS.mkdir(exist_ok=True)
     today = pd.Timestamp(latest["date"].iloc[0])
     today_str = today.strftime("%Y-%m-%d")
@@ -840,6 +1090,7 @@ def build_site(close, short_pred, short_eval, long_eval, latest, importance):
         "live_n": len(done),
         "stocks": stocks_hist,
         "importance": importance,
+        "nextday": nextday,
     }
     tpl = (ROOT / "dashboard_template.html").read_text(encoding="utf-8")
     html = tpl.replace("__DATA__", json.dumps(payload, ensure_ascii=False))
@@ -854,7 +1105,7 @@ def build_site(close, short_pred, short_eval, long_eval, latest, importance):
 def main():
     t0 = time.time()
     print("== 1/5 下載股價 ==")
-    close, volume, market, sox, fx = download_prices()
+    close, volume, opn, market, us, fx = download_prices()
     stale_cut = close.index[-1] - pd.Timedelta(days=5)
     stale = [c for c in close if close[c].last_valid_index() < stale_cut]
     print(f"股價 {close.shape[1]} 檔,{close.index[0].date()} ~ {close.index[-1].date()}")
@@ -865,7 +1116,7 @@ def main():
     update_finmind([c for c in close.columns if c != "0050"], token)
 
     print("== 3/5 建立特徵 ==")
-    data, stock_feats = build_panel(close, volume, market, sox, fx)
+    data, stock_feats = build_panel(close, volume, opn, market, us, fx)
     print(f"特徵 {len(stock_feats)} 個個股 + {len(MKT_FEATS)} 個大盤,共 {len(data)} 筆")
 
     print("== 4/5 滾動訓練與評估 ==")
@@ -880,6 +1131,14 @@ def main():
     except Exception as e:
         print("長期模型資料不足,略過:", e)
         long_eval = None
+
+    print("明日模型:")
+    nd_pred = walk_forward(data, stock_feats, NEXT)
+    nd_pred, _, nd_weights = adaptive_scores(nd_pred)
+    nd_eval = nextday_eval(nd_pred)
+    for r in nd_eval["ic"]:
+        print(f"  {r['model']:<12} Rank IC {r['ric']:.4f}  最近20天 {r['ric20']:.4f}")
+    print(f"  前10名隔天贏過平均的天數比例 {nd_eval['hit']:.1%},換股比例 {nd_eval['turnover']:.0%}")
 
     print("== 5/5 今日預測與網站 ==")
     dates = np.sort(data["date"].unique())
@@ -914,7 +1173,14 @@ def main():
               "raw_debt_ratio", "raw_cash_to_assets", "defensive"]:
         if k not in latest:
             latest[k] = np.nan
-    build_site(close, short_pred, short_eval, long_eval, latest, importance)
+    latest_nd, nd_w = nextday_predict(data, stock_feats, nd_pred, nd_weights, nd_eval, close, stale, today)
+    DOCS.mkdir(exist_ok=True)
+    stage = "盤前" if nd_w["us_ready"] else "盤後初步"
+    print(f"明日預測:{stage}(美股隔夜資料{'已' if nd_w['us_ready'] else '尚未'}收盤)")
+    live = nextday_log(close, opn, latest_nd, pd.Timestamp(today).strftime("%Y-%m-%d"), stage)
+    nextday = nextday_payload(latest_nd, nd_w, nd_eval, live)
+    nextday["stage"] = stage
+    build_site(close, short_pred, short_eval, long_eval, latest, importance, nextday)
     print(f"完成,共花 {(time.time() - t0) / 60:.1f} 分鐘")
 
 

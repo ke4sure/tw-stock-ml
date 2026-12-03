@@ -59,6 +59,7 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
  </div>
  <nav class="tabs" id="tabs">
   <button class="tab on" data-p="home">總覽</button>
+  <button class="tab" data-p="next">明日</button>
   <button class="tab" data-p="rank">排名</button>
   <button class="tab" data-p="live">成績單</button>
   <button class="tab" data-p="model">模型</button>
@@ -74,6 +75,24 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
    <div><h2>長期最看好</h2><div class="card list" id="topL"></div></div>
    <div><h2>防守型前 10 <span class="k">(現金多、負債低、現金流穩)</span></h2><div class="card list" id="topD"></div></div>
   </div>
+ </section>
+
+ <section class="page" id="p-next">
+  <div id="ndHead" class="grid g2"></div>
+  <h2>明日預測</h2>
+  <p class="note">預測價 = 今天收盤 × (1 + 歷史上同分數組的隔天平均超額報酬);區間 = ±1 個標準差(近 20 日波動),約 2/3 的機率落在區間內</p>
+  <div class="tools"><input id="ndq" placeholder="搜尋代號 / 名稱"></div>
+  <div class="tbl" style="max-height:460px"><table id="ndT"></table></div>
+  <h2>對答案</h2>
+  <div id="ndLive"></div>
+  <h2>模型在學什麼</h2>
+  <p class="note">三個子模型依「最近 20 個交易日誰比較準」自動調整權重;越近的資料訓練權重越高</p>
+  <div class="two">
+   <div class="card"><div class="cbox" style="height:240px"><canvas id="ndW"></canvas></div></div>
+   <div class="tbl"><table id="ndIC"></table></div>
+  </div>
+  <h2>歷史回測(樣本外)</h2>
+  <div class="card"><div class="cbox" style="height:240px"><canvas id="ndCum"></canvas></div></div>
  </section>
 
  <section class="page" id="p-rank">
@@ -238,7 +257,64 @@ const ZH = { ret_1: '1日報酬', ret_5: '5日報酬', ret_20: '20日報酬', re
   ocf_to_assets: '營業現金流/資產', accruals: '應計項目', cash_to_assets: '現金/資產', debt_ratio: '負債比',
   current_ratio: '流動比', fcf_pos_8q: '現金流穩定度' };
 
+// 明日
+const ND = D.nextday;
+if (ND) {
+  const W = ND.weights || {}, us = W.us || {};
+  $('ndHead').innerHTML = [
+    ['預測依據', ND.stage === '盤前' ? '盤前(含美股)' : '盤後初步', ND.stage === '盤前' ? '已納入昨晚美股收盤' : '美股還沒收盤,早上會再更新一次'],
+    ['昨晚美股', us.sox_night == null ? '尚未收盤' : '費半 ' + sr(us.sox_night), us.sox_night == null ? '' : `那斯達克 ${sr(us.ndx_night)} · 台積電ADR ${sr(us.tsm_night)}`],
+    ['歷史:前10名隔天勝率', pct(ND.hit), `樣本外 ${ND.days} 天(收盤對收盤)`],
+    ['歷史:實際可交易勝率', pct(ND.hit_oc), '開盤買、收盤賣'],
+  ].map(c => `<div class="card"><div class="k">${c[0]}</div><div class="v" style="font-size:19px">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('');
+  const drawND = () => {
+    const qq = $('ndq').value.trim();
+    $('ndT').innerHTML = '<tr><th>#</th><th class="l">代號</th><th class="l">名稱</th><th class="l">產業</th><th>分數</th><th>贏過平均機率</th><th>預期超額</th><th>今日收盤</th><th>預測價</th><th>區間</th></tr>' +
+      ND.rows.filter(r => !qq || r.code.includes(qq) || r.name.includes(qq)).map(r => `<tr class="${r.rank <= 10 ? 'w' : ''}"><td class="mut">${r.rank}</td><td class="l">${r.code}</td><td class="l"><b>${r.name}</b></td><td class="l mut">${r.ind}</td>
+      <td>${bar(r.score)}${pct(r.score)}</td><td>${pct(r.p)}</td><td class="${cl(r.ret)}">${r.ret == null ? '–' : (r.ret > 0 ? '+' : '') + (r.ret * 100).toFixed(2) + '%'}</td>
+      <td>${r.close ?? '–'}</td><td><b>${r.price ?? '–'}</b></td><td class="mut">${r.low ?? '–'} ~ ${r.high ?? '–'}</td></tr>`).join('');
+  };
+  $('ndq').oninput = drawND; drawND();
+  const L = ND.live;
+  $('ndLive').innerHTML = !L ? '<div class="card s">第一筆預測要等下一個交易日收盤後才能對答案</div>' : `
+   <div class="grid g2">${[
+     ['前10名贏過平均', pct(L.top_win), `${L.n} 天實際紀錄`],
+     ['方向猜對比例', pct(L.dir_hit), '每檔股票相對大盤的漲跌方向'],
+     ['落在預測區間內', pct(L.in_range), '理論值約 68%'],
+     ['可交易勝率', pct(L.oc_win), '開盤買、收盤賣'],
+   ].map(c => `<div class="card"><div class="k">${c[0]}</div><div class="v" style="font-size:20px">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('')}</div>
+   <h2 style="font-size:14px">最近一次:${L.last_d} 的預測 vs 隔天實際</h2>
+   <div class="tbl" style="max-height:420px"><table>
+    <tr><th>#</th><th class="l">股票</th><th>預期超額</th><th>預測價</th><th>實際收盤</th><th>實際漲跌</th><th>相對大盤</th><th class="l">方向</th><th class="l">區間</th></tr>
+    ${L.detail.map(r => `<tr><td class="mut">${r.rank}</td><td class="l">${r.code} <b>${r.name}</b></td>
+      <td class="${cl(r.pred)}">${r.pred == null ? '–' : (r.pred * 100).toFixed(2) + '%'}</td><td>${r.price ?? '–'}</td><td>${r.actual ?? '–'}</td>
+      <td class="${cl(r.aret)}">${sr(r.aret)}</td><td class="${cl(r.aex)}">${sr(r.aex)}</td>
+      <td class="l ${r.ok ? 'ok' : 'no'}">${r.ok ? '✓' : '✕'}</td><td class="l ${r.rng ? 'ok' : 'no'}">${r.rng ? '內' : '外'}</td></tr>`).join('')}
+   </table></div>
+   <div class="two">
+    <div><h2 style="font-size:14px">每日紀錄</h2><div class="tbl" style="max-height:300px"><table>
+     <tr><th class="l">預測日</th><th class="l">依據</th><th>前10超額</th><th>可交易</th><th>方向對</th><th>大盤</th></tr>
+     ${L.days.map(r => `<tr><td class="l">${r.date}→${r.next.slice(5)}</td><td class="l mut">${r.stage || ''}</td><td class="${cl(r.top)}"><b>${sr(r.top)}</b></td><td class="${cl(r.oc)}">${sr(r.oc)}</td><td>${pct(r.dir)}</td><td class="${cl(r.mkt)}">${sr(r.mkt)}</td></tr>`).join('')}
+    </table></div></div>
+    <div><h2 style="font-size:14px">錯在哪裡:各產業方向猜對率</h2><div class="card list">
+     ${L.by_ind.map(r => `<div><span>${r.ind} <span class="mut">(${r.n})</span></span><b class="${r.hit < 0.5 ? 'no' : 'ok'}">${pct(r.hit)}</b></div>`).join('')}
+     ${Object.entries(L.by_mkt || {}).map(([k, v]) => `<div><span>${k}:前10贏過平均</span><b>${pct(v)}</b></div>`).join('')}
+    </div></div>
+   </div>`;
+  $('ndIC').innerHTML = '<tr><th class="l">模型</th><th>Rank IC</th><th>最近20天</th><th>權重</th></tr>' +
+    ND.ic.map(r => `<tr><td class="l">${r.model}</td><td><b>${f(r.ric, 3)}</b></td><td class="${cl(r.ric20)}">${f(r.ric20, 3)}</td><td>${(W.now || {})[r.model] != null ? pct(W.now[r.model]) : ''}</td></tr>`).join('');
+}
+
 const DRAW = {
+  next() {
+    if (!ND) return;
+    const H = ND.weights.hist, cols = ['#2563eb', '#a78bfa', '#0ea5e9'];
+    mk('ndW', { type: 'line', data: { labels: H.dates, datasets: Object.keys(H).filter(k => k !== 'dates').map((k, i) =>
+      ({ label: k, data: H[k], borderColor: cols[i], pointRadius: 0, borderWidth: 1.5 })) },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } }, scales: { y: { min: 0, max: 1, ticks: { callback: v => v * 100 + '%' } } } } });
+    mk('ndCum', { type: 'line', data: { labels: ND.cum.dates, datasets: [{ label: '前10名累積超額(未扣成本)', data: ND.cum.v, borderColor: '#2563eb', pointRadius: 0, borderWidth: 1.5 }] },
+      options: { maintainAspectRatio: false, plugins: { legend: { position: 'bottom', labels: { boxWidth: 12 } } } } });
+  },
   live() {
     const B = D.bt;
     mk('cum', { type: 'line', data: { labels: B.dates, datasets: [
