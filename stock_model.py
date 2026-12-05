@@ -1,5 +1,5 @@
 """
-台股機器學習選股模型 v5
+台股機器學習選股模型 v6
 - 價量(yfinance)+ 基本面 / 估值 / 籌碼(FinMind)
 - 明日(1 交易日)、短期(20 交易日)、長期(250 交易日)三個模型;明日模型每天對答案並依錯誤調整權重
 - LightGBM 迴歸 + Ridge + LambdaRank 排序 → 扣掉產業 / beta / 規模影響 → 5 日平滑 = 主要分數
@@ -116,9 +116,11 @@ def download_prices():
             out.append(x)
         return out
 
-    def _one(t):
+    def _one(t, field="Close"):
         raw = yf.download(t, start=START, auto_adjust=True, progress=False)
-        s = raw["Close"]
+        if field not in raw:
+            return pd.Series(dtype=float)
+        s = raw[field]
         if isinstance(s, pd.DataFrame):
             s = s.iloc[:, 0]
         return s.dropna()
@@ -141,9 +143,15 @@ def download_prices():
     close = pd.concat(closes, axis=1).sort_index().dropna(how="all")
     volume = pd.concat(vols, axis=1).reindex(close.index)
     opn = pd.concat(opens, axis=1).reindex(close.index)
+    # 台股還沒收盤(台灣時間 14:30 前)時,今天那一列只是盤中價格 → 不使用
+    now_tw = datetime.utcnow() + timedelta(hours=8)
+    if close.index[-1].date() == now_tw.date() and (now_tw.hour, now_tw.minute) < (14, 30):
+        print(f"⚠ 現在台灣時間 {now_tw:%H:%M},今天還沒收盤,不使用今天的盤中價格")
+        close, volume, opn = close.iloc[:-1], volume.iloc[:-1], opn.iloc[:-1]
     market = _one(MARKET_TICKER).reindex(close.index).ffill()
+    mkt_open = _one(MARKET_TICKER, "Open").reindex(close.index)
     us = {"sox": _one(SOX_TICKER), "ndx": _one(NDX_TICKER), "tsm": _one(TSM_ADR)}
-    return close, volume, opn, market, us, _one(FX_TICKER)
+    return close, volume, opn, market, us, _one(FX_TICKER), mkt_open
 
 
 FM_URL = "https://api.finmindtrade.com/api/v4/data"
@@ -808,7 +816,7 @@ def nextday_eval(pred):
     p["dec"] = np.ceil(p.groupby("date")["adapt"].rank(pct=True) * 10).clip(1, 10).astype(int)
     # 校正表:分數落在第幾組 → 歷史上隔天平均超額報酬、贏過平均的機率(用最近兩年)
     rec = p[p["date"] >= p["date"].max() - np.timedelta64(730, "D")]
-    calib = rec.groupby("dec")["excess"].agg(mean="mean", p_win=lambda x: (x > 0).mean())
+    calib = rec.groupby("dec")["excess"].agg(mean="mean", p_win=lambda x: (x > 0).mean(), n="count")
     ic = []
     p["us_base"] = p.groupby("date")["sox_exp"].rank(pct=True)
     for col, name in ([("adapt", "動態權重(主要)"), ("ens", "固定平均")] + [(m + "_r", SUB_NAMES[m]) for m in SUBS if m + "_r" in p]
@@ -922,6 +930,8 @@ def nextday_predict(data, stock_feats, nd_pred, nd_weights, nd_eval, close, stal
     calib = nd_eval["calib"]
     tmp["pred_ret"] = tmp["dec"].map(calib["mean"])
     tmp["p_win"] = tmp["dec"].map(calib["p_win"])
+    tmp["signal"] = np.where(tmp["p_win"] >= SIGNAL_UP, "偏多", np.where(tmp["p_win"] <= SIGNAL_DN, "偏空", "中性"))
+    tmp["us_exp"] = lt["raw_sox_exp"].values if us_ready else np.nan
     tmp["close"] = tmp["ticker"].map(close.loc[today])
     tmp["pred_price"] = tmp["close"] * (1 + tmp["pred_ret"])
     sd = tmp["raw_vol_20"].fillna(tmp["raw_vol_20"].median())
@@ -942,6 +952,7 @@ def nextday_payload(latest_nd, weights, nd_eval, live):
     out = {
         "rows": [{"rank": int(r["rank"]), "code": r["ticker"], "name": r["name"], "ind": r["industry"],
                   "score": _c(r["score"], 3), "p": _c(r["p_win"], 3), "ret": _c(r["pred_ret"], 5),
+                  "sig": r["signal"], "us": _c(r["us_exp"]),
                   "close": _c(r["close"], 2), "price": _c(r["pred_price"], 2),
                   "low": _c(r["low"], 2), "high": _c(r["high"], 2)} for _, r in latest_nd.iterrows()],
         "weights": weights,
@@ -949,7 +960,9 @@ def nextday_payload(latest_nd, weights, nd_eval, live):
         "hit": _c(nd_eval["hit"], 3), "gross": _c(nd_eval["gross_ann"]), "net": _c(nd_eval["net_ann"]),
         "hit_oc": _c(nd_eval["hit_oc"], 3), "gross_oc": _c(nd_eval["gross_oc"]),
         "turnover": _c(nd_eval["turnover"], 3), "days": nd_eval["days"],
-        "calib": [{"dec": int(d), "mean": _c(r["mean"], 5), "p": _c(r["p_win"], 3)} for d, r in nd_eval["calib"].iterrows()],
+        "calib": [{"dec": int(d), "mean": _c(r["mean"], 5), "p": _c(r["p_win"], 3), "n": int(r["n"])}
+                  for d, r in nd_eval["calib"].iterrows()],
+        "sig_up": SIGNAL_UP, "sig_dn": SIGNAL_DN,
         "cum": {"dates": [d.strftime("%Y-%m-%d") for d in cum.index[::5]], "v": [_c(v) for v in cum.values[::5]]},
         "live": None,
     }
@@ -974,6 +987,62 @@ def nextday_payload(latest_nd, weights, nd_eval, live):
             "by_ind": [{"ind": i, "hit": _c(r["mean"], 3), "n": int(r["count"])} for i, r in live["by_ind"].iterrows()],
             "by_mkt": {k: _c(v, 3) for k, v in live["by_mkt"].items()},
         }
+    return out
+
+
+
+# ============================================================
+# 5c. 明日大盤方向:昨晚美股 → 台股加權指數
+# ============================================================
+SIGNAL_UP, SIGNAL_DN = 0.53, 0.47   # 個股訊號:歷史勝率 ≥ 53% 偏多、≤ 47% 偏空,其餘中性
+
+
+def market_direction(market, mkt_open, us):
+    """用昨晚費半、那斯達克、台積電 ADR 漲跌 + 台股近期走勢,預測台股明天漲或跌。
+    歷史準確率用 walk-forward(每次只用過去資料訓練)計算。"""
+    from sklearn.linear_model import LinearRegression, LogisticRegression
+    idx = market.index
+    df = pd.DataFrame({k + "_night": us_night(us[k], idx) for k in ["sox", "ndx", "tsm"]})
+    df["ret_0"] = pct(market)
+    df["ret_5"] = pct(market, 5)
+    df["next"] = market.shift(-1) / market - 1
+    df["gap"] = mkt_open.shift(-1) / market - 1 if mkt_open.notna().any() else np.nan
+    feats = ["sox_night", "ndx_night", "tsm_night", "ret_0", "ret_5"]
+    hist = df.dropna(subset=feats + ["next"])
+    if len(hist) < 700:
+        return None
+    probs = pd.Series(np.nan, index=hist.index)
+    for i in range(500, len(hist), 60):
+        tr = hist.iloc[:i]
+        m = LogisticRegression(C=1.0, max_iter=500).fit(tr[feats], tr["next"] > 0)
+        probs.iloc[i:i + 60] = m.predict_proba(hist.iloc[i:i + 60][feats])[:, 1]
+    ev = hist.assign(p=probs).dropna(subset=["p"])
+    right = (ev["p"] > 0.5) == (ev["next"] > 0)
+    conf = ev[(ev["p"] >= 0.6) | (ev["p"] <= 0.4)]
+    conf_right = (conf["p"] > 0.5) == (conf["next"] > 0)
+    bins = [-np.inf, -0.02, -0.01, 0, 0.01, 0.02, np.inf]
+    labels = ["跌超過 2%", "跌 1~2%", "跌 0~1%", "漲 0~1%", "漲 1~2%", "漲超過 2%"]
+    g = hist.groupby(pd.cut(hist["sox_night"], bins, labels=labels), observed=False)
+    table = [{"bin": str(k), "n": int(len(v)), "up": _c((v["next"] > 0).mean(), 3),
+              "avg": _c(v["next"].mean()), "gap": _c(v["gap"].mean()) if "gap" in v else None}
+             for k, v in g]
+    out = {
+        "acc": _c(right.mean(), 3), "n": int(len(ev)),
+        "base": _c((ev["next"] > 0).mean(), 3),
+        "acc_conf": _c(conf_right.mean(), 3) if len(conf) else None, "n_conf": int(len(conf)),
+        "table": table, "ready": False,
+    }
+    last = df.iloc[-1]
+    if last[feats].notna().all():
+        clf = LogisticRegression(C=1.0, max_iter=500).fit(hist[feats], hist["next"] > 0)
+        reg = LinearRegression().fit(hist[feats], hist["next"])
+        x = last[feats].to_frame().T.astype(float)
+        p_up = float(clf.predict_proba(x)[:, 1][0])
+        bin_now = pd.cut(pd.Series([last["sox_night"]]), bins, labels=labels).iloc[0]
+        out.update({"ready": True, "p_up": _c(p_up, 3), "exp": _c(float(reg.predict(x)[0]), 5),
+                    "sox": _c(last["sox_night"]), "ndx": _c(last["ndx_night"]), "tsm": _c(last["tsm_night"]),
+                    "bin": str(bin_now),
+                    "label": "偏漲" if p_up >= 0.6 else "偏跌" if p_up <= 0.4 else "中性"})
     return out
 
 
@@ -1102,10 +1171,50 @@ def build_site(close, short_pred, short_eval, long_eval, latest, importance, nex
 # ============================================================
 # 7. 主流程
 # ============================================================
+def repair_conflicts():
+    """修復被 git 合併衝突標記弄壞的資料檔(保留較新的那一份)"""
+    fixed = []
+    for folder in (DATA_DIR, DOCS):
+        if not folder.exists():
+            continue
+        for f in folder.rglob("*"):
+            if not f.is_file() or f.suffix not in (".csv", ".json", ".html"):
+                continue
+            try:
+                text = f.read_text(encoding="utf-8-sig")
+            except Exception:
+                continue
+            if "<<<<<<< " not in text:
+                continue
+            out, mode = [], None
+            for line in text.splitlines(keepends=True):
+                if line.startswith("<<<<<<< "):
+                    mode = "old"
+                elif line.startswith("=======") and mode == "old":
+                    mode = "new"
+                elif line.startswith(">>>>>>> ") and mode == "new":
+                    mode = None
+                elif mode != "old":
+                    out.append(line)
+            new_text = "".join(out)
+            if f.suffix == ".json":
+                try:
+                    json.loads(new_text)
+                except Exception:
+                    f.unlink()          # 修不好就刪掉,下次自動重抓
+                    fixed.append(f.name + "(已刪除重建)")
+                    continue
+            f.write_text(new_text, encoding="utf-8-sig" if f.suffix == ".csv" else "utf-8")
+            fixed.append(f.name)
+    if fixed:
+        print("⚠ 修復了被合併衝突弄壞的檔案:", fixed[:10], "…" if len(fixed) > 10 else "")
+
+
 def main():
     t0 = time.time()
+    repair_conflicts()
     print("== 1/5 下載股價 ==")
-    close, volume, opn, market, us, fx = download_prices()
+    close, volume, opn, market, us, fx, mkt_open = download_prices()
     stale_cut = close.index[-1] - pd.Timedelta(days=5)
     stale = [c for c in close if close[c].last_valid_index() < stale_cut]
     print(f"股價 {close.shape[1]} 檔,{close.index[0].date()} ~ {close.index[-1].date()}")
@@ -1180,6 +1289,11 @@ def main():
     live = nextday_log(close, opn, latest_nd, pd.Timestamp(today).strftime("%Y-%m-%d"), stage)
     nextday = nextday_payload(latest_nd, nd_w, nd_eval, live)
     nextday["stage"] = stage
+    try:
+        nextday["market"] = market_direction(market, mkt_open, us)
+    except Exception as e:
+        print("大盤方向預測失敗:", e)
+        nextday["market"] = None
     build_site(close, short_pred, short_eval, long_eval, latest, importance, nextday)
     print(f"完成,共花 {(time.time() - t0) / 60:.1f} 分鐘")
 

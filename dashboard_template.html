@@ -50,6 +50,9 @@ input,select{font:inherit;padding:8px 12px;border:1px solid var(--line);border-r
 .list div{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);font-size:13.5px}
 .list div:last-child{border:0}
 @media(min-width:900px){#watch{grid-template-columns:repeat(5,1fr)}}
+.sig{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}
+.sig.up{background:#fee2e2;color:#b91c1c}.sig.dn{background:#dcfce7;color:#15803d}.sig.nt{background:#f1f5f9;color:#64748b}
+.big{font-size:30px;font-weight:700}
 footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
 </style></head><body>
 <header>
@@ -78,10 +81,15 @@ footer{text-align:center;font-size:12px;color:var(--sub);padding:10px 0 30px}
  </section>
 
  <section class="page" id="p-next">
-  <div id="ndHead" class="grid g2"></div>
+  <h2>明日大盤方向</h2>
+  <div id="mkt"></div>
+  <div id="ndHead" class="grid g2" style="margin-top:14px"></div>
+  <h2>個股訊號</h2>
+  <p class="note" id="sigNote"></p>
+  <div id="calib" class="tbl" style="margin-bottom:12px"></div>
   <h2>明日預測</h2>
   <p class="note">預測價 = 今天收盤 × (1 + 歷史上同分數組的隔天平均超額報酬);區間 = ±1 個標準差(近 20 日波動),約 2/3 的機率落在區間內</p>
-  <div class="tools"><input id="ndq" placeholder="搜尋代號 / 名稱"></div>
+  <div class="tools"><input id="ndq" placeholder="搜尋代號 / 名稱"><label class="s" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="ndOnly" style="margin:0"> 只看明確訊號</label></div>
   <div class="tbl" style="max-height:460px"><table id="ndT"></table></div>
   <h2>對答案</h2>
   <div id="ndLive"></div>
@@ -145,6 +153,7 @@ const sr = v => v == null ? '–' : (v > 0 ? '+' : '') + (v * 100).toFixed(1) + 
 const cl = v => v == null ? '' : v > 0 ? 'up' : v < 0 ? 'down' : '';
 const f = (v, d) => v == null ? '–' : v.toFixed(d);
 const chg = v => v == null ? '<span class="mut">新</span>' : v > 0 ? `<span class="up">▲${v}</span>` : v < 0 ? `<span class="down">▼${-v}</span>` : '<span class="mut">–</span>';
+const sigTag = v => `<span class="sig ${v === '偏多' ? 'up' : v === '偏空' ? 'dn' : 'nt'}">${v || '–'}</span>`;
 const bar = v => `<span class="bar"><i style="width:${(v || 0) * 100}%"></i></span>`;
 document.querySelectorAll('.H').forEach(e => e.textContent = D.horizon);
 document.querySelectorAll('.N').forEach(e => e.textContent = D.topn);
@@ -186,6 +195,8 @@ $('kpi').innerHTML = [
   ['回測年化', sr(E.ann), '全部平均 ' + sr(A.ann)],
   ['勝率', pct(E.win), '贏過全部平均的期數'],
   ['實盤紀錄', D.live_win == null ? '累積中' : pct(D.live_win), D.live_n + ' 筆已驗證'],
+  ...(D.nextday && D.nextday.market ? [['明日大盤', D.nextday.market.ready ? D.nextday.market.label + ' ' + pct(D.nextday.market.p_up) : '等美股收盤',
+     '歷史準確率 ' + pct(D.nextday.market.acc) + ' · 詳見「明日」']] : []),
 ].map(c => `<div class="card"><div class="k">${c[0]}</div><div class="v">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('');
 
 D.today.forEach(r => r.top10 = r.rank <= 10);
@@ -263,18 +274,42 @@ if (ND) {
   const W = ND.weights || {}, us = W.us || {};
   $('ndHead').innerHTML = [
     ['預測依據', ND.stage === '盤前' ? '盤前(含美股)' : '盤後初步', ND.stage === '盤前' ? '已納入昨晚美股收盤' : '美股還沒收盤,早上會再更新一次'],
-    ['昨晚美股', us.sox_night == null ? '尚未收盤' : '費半 ' + sr(us.sox_night), us.sox_night == null ? '' : `那斯達克 ${sr(us.ndx_night)} · 台積電ADR ${sr(us.tsm_night)}`],
     ['歷史:前10名隔天勝率', pct(ND.hit), `樣本外 ${ND.days} 天(收盤對收盤)`],
     ['歷史:實際可交易勝率', pct(ND.hit_oc), '開盤買、收盤賣'],
   ].map(c => `<div class="card"><div class="k">${c[0]}</div><div class="v" style="font-size:19px">${c[1]}</div><div class="s">${c[2]}</div></div>`).join('');
   const drawND = () => {
     const qq = $('ndq').value.trim();
-    $('ndT').innerHTML = '<tr><th>#</th><th class="l">代號</th><th class="l">名稱</th><th class="l">產業</th><th>分數</th><th>贏過平均機率</th><th>預期超額</th><th>今日收盤</th><th>預測價</th><th>區間</th></tr>' +
-      ND.rows.filter(r => !qq || r.code.includes(qq) || r.name.includes(qq)).map(r => `<tr class="${r.rank <= 10 ? 'w' : ''}"><td class="mut">${r.rank}</td><td class="l">${r.code}</td><td class="l"><b>${r.name}</b></td><td class="l mut">${r.ind}</td>
-      <td>${bar(r.score)}${pct(r.score)}</td><td>${pct(r.p)}</td><td class="${cl(r.ret)}">${r.ret == null ? '–' : (r.ret > 0 ? '+' : '') + (r.ret * 100).toFixed(2) + '%'}</td>
+    const only = $('ndOnly').checked;
+    $('ndT').innerHTML = '<tr><th>#</th><th class="l">代號</th><th class="l">名稱</th><th class="l">產業</th><th class="l">訊號</th><th>歷史勝率</th><th>美股連動</th><th>預期超額</th><th>今日收盤</th><th>預測價</th><th>區間</th></tr>' +
+      ND.rows.filter(r => (!qq || r.code.includes(qq) || r.name.includes(qq)) && (!only || r.sig !== '中性')).map(r => `<tr class="${r.rank <= 10 ? 'w' : ''}"><td class="mut">${r.rank}</td><td class="l">${r.code}</td><td class="l"><b>${r.name}</b></td><td class="l mut">${r.ind}</td>
+      <td class="l">${sigTag(r.sig)}</td><td>${pct(r.p)}</td><td class="${cl(r.us)}">${r.us == null ? '–' : sr(r.us)}</td><td class="${cl(r.ret)}">${r.ret == null ? '–' : (r.ret > 0 ? '+' : '') + (r.ret * 100).toFixed(2) + '%'}</td>
       <td>${r.close ?? '–'}</td><td><b>${r.price ?? '–'}</b></td><td class="mut">${r.low ?? '–'} ~ ${r.high ?? '–'}</td></tr>`).join('');
   };
-  $('ndq').oninput = drawND; drawND();
+  $('ndq').oninput = drawND; $('ndOnly').onchange = drawND; drawND();
+  // 大盤方向
+  const M = ND.market;
+  $('mkt').innerHTML = !M ? '<div class="card s">資料不足</div>' : `
+   <div class="grid g2">
+    <div class="card"><div class="k">明天台股大盤</div>
+     <div class="big ${M.ready ? (M.label === '偏漲' ? 'up' : M.label === '偏跌' ? 'down' : '') : 'mut'}">${M.ready ? M.label : '等美股收盤'}</div>
+     <div class="s">${M.ready ? `上漲機率 ${pct(M.p_up)} · 預期 ${sr(M.exp)}` : '早上 07:13 更新(納入昨晚美股)'}</div></div>
+    <div class="card"><div class="k">昨晚美股</div><div class="v" style="font-size:19px">${M.ready ? '費半 ' + sr(M.sox) : '尚未收盤'}</div>
+     <div class="s">${M.ready ? `那斯達克 ${sr(M.ndx)} · 台積電ADR ${sr(M.tsm)}` : ''}</div></div>
+    <div class="card"><div class="k">歷史準確率(全部)</div><div class="v" style="font-size:19px">${pct(M.acc)}</div>
+     <div class="s">${M.n} 天樣本外 · 天天猜漲 ${pct(M.base)}</div></div>
+    <div class="card"><div class="k">歷史準確率(高信心)</div><div class="v" style="font-size:19px">${pct(M.acc_conf)}</div>
+     <div class="s">上漲機率 ≥60% 或 ≤40% 的 ${M.n_conf} 天</div></div>
+   </div>
+   <h2 style="font-size:14px">過去:昨晚費半漲跌 → 台股隔天</h2>
+   <div class="tbl"><table><tr><th class="l">昨晚費半</th><th>天數</th><th>台股隔天上漲比例</th><th>平均漲跌</th><th>平均開盤跳空</th></tr>
+    ${M.table.map(r => `<tr class="${M.ready && r.bin === M.bin ? 'w' : ''}"><td class="l">${r.bin}${M.ready && r.bin === M.bin ? ' ← 今天' : ''}</td><td>${r.n}</td><td><b>${pct(r.up)}</b></td><td class="${cl(r.avg)}">${sr(r.avg)}</td><td class="${cl(r.gap)}">${sr(r.gap)}</td></tr>`).join('')}
+   </table></div>`;
+  // 個股訊號準確率
+  const nUp = ND.rows.filter(r => r.sig === '偏多').length, nDn = ND.rows.filter(r => r.sig === '偏空').length;
+  $('sigNote').textContent = `依分數分成 10 組,看最近兩年每組「隔天贏過平均」的實際比例:≥ ${pct(ND.sig_up)} 標偏多、≤ ${pct(ND.sig_dn)} 標偏空。今天偏多 ${nUp} 檔、偏空 ${nDn} 檔` + (ND.stage === '盤前' ? '' : '(盤後初步版,早上加入美股後會更新)');
+  $('calib').innerHTML = '<table><tr><th class="l">分數組</th>' + ND.calib.map(c => `<th>${c.dec}</th>`).join('') + '</tr>' +
+    '<tr><td class="l">贏過平均比例</td>' + ND.calib.map(c => `<td><b class="${c.p >= ND.sig_up ? 'up' : c.p <= ND.sig_dn ? 'down' : ''}">${pct(c.p)}</b></td>`).join('') + '</tr>' +
+    '<tr><td class="l">平均超額</td>' + ND.calib.map(c => `<td class="${cl(c.mean)}">${c.mean == null ? '–' : (c.mean * 100).toFixed(2) + '%'}</td>`).join('') + '</tr></table>';
   const L = ND.live;
   $('ndLive').innerHTML = !L ? '<div class="card s">第一筆預測要等下一個交易日收盤後才能對答案</div>' : `
    <div class="grid g2">${[
