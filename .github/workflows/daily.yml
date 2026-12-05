@@ -38,7 +38,12 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git pull --rebase --autostash || true
           git add docs data || true
-          git diff --cached --quiet || git commit -m "每日更新 $(TZ=Asia/Taipei date '+%F %H:%M')"
-          git push
+          git diff --cached --quiet && exit 0
+          git commit -m "每日更新 $(TZ=Asia/Taipei date '+%F %H:%M')"
+          # 推送失敗(別次執行剛好先推)→ 以這次較新的結果為準重新接上,不會產生衝突標記
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase -X theirs || { git rebase --abort; exit 1; }
+          done
+          exit 1
