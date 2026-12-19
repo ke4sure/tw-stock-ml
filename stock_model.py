@@ -143,11 +143,25 @@ def download_prices():
     close = pd.concat(closes, axis=1).sort_index().dropna(how="all")
     volume = pd.concat(vols, axis=1).reindex(close.index)
     opn = pd.concat(opens, axis=1).reindex(close.index)
-    # 台股還沒收盤(台灣時間 14:30 前)時,今天那一列只是盤中價格 → 不使用
+    # 只保留「已經收盤」的交易日:依台灣時間決定最後一個完整交易日,
+    # 不依賴 Yahoo 最後一列的日期標記(午夜後執行時標記可能不準)
+    for df_ in (close, volume, opn):
+        if getattr(df_.index, "tz", None) is not None:
+            df_.index = df_.index.tz_convert("Asia/Taipei").tz_localize(None)
+        df_.index = df_.index.normalize()
     now_tw = datetime.utcnow() + timedelta(hours=8)
-    if close.index[-1].date() == now_tw.date() and (now_tw.hour, now_tw.minute) < (14, 30):
-        print(f"⚠ 現在台灣時間 {now_tw:%H:%M},今天還沒收盤,不使用今天的盤中價格")
+    today_tw = pd.Timestamp(now_tw.date())
+    done_today = now_tw.weekday() < 5 and (now_tw.hour, now_tw.minute) >= (14, 30)
+    last_ok = today_tw if done_today else today_tw - pd.Timedelta(days=1)
+    raw_tail = [f"{d.date()}:{int(close.loc[d].notna().sum())}檔" for d in close.index[-4:]]
+    keep = close.index <= last_ok
+    close, volume, opn = close[keep], volume[keep], opn[keep]
+    # 最後一天若只有少數股票有報價(資料還沒更新完),也先不用
+    while len(close) and close.iloc[-1].notna().sum() < max(MIN_STOCKS, 0.5 * close.shape[1]):
         close, volume, opn = close.iloc[:-1], volume.iloc[:-1], opn.iloc[:-1]
+    DIAG.update({"run_tw": f"{now_tw:%Y-%m-%d %H:%M}", "last_ok": str(last_ok.date()),
+                 "yahoo_tail": raw_tail, "used_last": str(close.index[-1].date())})
+    print(f"台灣時間 {now_tw:%m/%d %H:%M};Yahoo 最後幾天 {raw_tail};採用到 {close.index[-1].date()}")
     market = _one(MARKET_TICKER).reindex(close.index).ffill()
     mkt_open = _one(MARKET_TICKER, "Open").reindex(close.index)
     us = {"sox": _one(SOX_TICKER), "ndx": _one(NDX_TICKER), "tsm": _one(TSM_ADR)}
@@ -155,6 +169,7 @@ def download_prices():
 
 
 FM_URL = "https://api.finmindtrade.com/api/v4/data"
+DIAG = {}   # 執行診斷資訊,會寫進網站資料,方便檢查
 
 
 def load_token():
@@ -1160,6 +1175,7 @@ def build_site(close, short_pred, short_eval, long_eval, latest, importance, nex
         "stocks": stocks_hist,
         "importance": importance,
         "nextday": nextday,
+        "diag": DIAG,
     }
     tpl = (ROOT / "dashboard_template.html").read_text(encoding="utf-8")
     html = tpl.replace("__DATA__", json.dumps(payload, ensure_ascii=False))
